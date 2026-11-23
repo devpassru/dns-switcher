@@ -250,7 +250,7 @@ public final class AppViewModel: ObservableObject {
                 if isDNSOverriddenByVPN {
                     activeModeText = "DoH приостановлен • VPN перехватил DNS"
                     if isBridgeInstalled && !isBridgeUpToDate {
-                        statusMessage = "Обновите DoH-мост (v3) для работы поверх VPN"
+                        statusMessage = "Обновите DoH-мост (v\(SystemDNSManager.requiredBridgeVersion)) для работы поверх VPN"
                     } else if !keepDoHOverVPN {
                         statusMessage = "Удержание DoH поверх VPN выключено в настройках"
                     } else {

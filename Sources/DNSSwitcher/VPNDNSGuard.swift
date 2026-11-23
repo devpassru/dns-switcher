@@ -11,6 +11,8 @@ public final class VPNDNSGuard: @unchecked Sendable {
     public static let shared = VPNDNSGuard()
 
     public static let origServersKey = "DNSSwitcherOrigServerAddresses"
+    public static let dohOverrideServiceID = "com.dnsswitcher.doh"
+    public static let dohOverrideDNSKey = "State:/Network/Service/com.dnsswitcher.doh/DNS"
     public static let configNotificationName = "com.dnsswitcher.vpnGuardConfigChanged"
 
     private static let proxyBundleKeywords = [
@@ -95,6 +97,49 @@ public final class VPNDNSGuard: @unchecked Sendable {
             return true
         }
         return currentAddrs.contains { SystemDNSManager.isValidNonLoopbackIPv4($0) }
+    }
+
+    /// Determines whether a `Setup:/Network/Service/*/DNS` dictionary overridden by OpenVPN Connect
+    /// (carrying `OpenVPNConnectOrigServerAddresses`) should be intercepted to route through `127.0.0.1`.
+    public static func shouldInterceptOpenVPNSetupDNS(dnsDict: [String: Any]) -> Bool {
+        guard dnsDict["OpenVPNConnectOrigServerAddresses"] != nil else { return false }
+        if isDomainScopedOnly(dnsDict: dnsDict) {
+            return false
+        }
+
+        let currentAddrs = dnsDict["ServerAddresses"] as? [String] ?? []
+        let origAddrs = dnsDict[origServersKey] as? [String] ?? []
+        let allIPs = currentAddrs + origAddrs
+
+        if allIPs.contains(where: { isFakeIPAddress($0) }) {
+            return false
+        }
+        if !origAddrs.isEmpty {
+            return true
+        }
+        return currentAddrs.contains { SystemDNSManager.isValidNonLoopbackIPv4($0) }
+    }
+
+    /// Builds a high-priority catch-all DNS resolver dictionary for `State:/Network/Service/com.dnsswitcher.doh/DNS`
+    /// that supersedes OpenVPN Connect's `Setup:/Network/Service/*/DNS` override without triggering `MacDNSWatchdog`.
+    public static func makeDoHOverrideDNSDict(searchOrder: Int = 100) -> [String: Any] {
+        let clampedOrder = max(1, searchOrder)
+        return [
+            "ServerAddresses": ["127.0.0.1"],
+            "SupplementalMatchDomains": [""],
+            "SupplementalMatchOrders": [clampedOrder],
+            "SupplementalMatchDomainsNoSearch": 1,
+            "SearchOrder": clampedOrder
+        ]
+    }
+
+    /// Removes only the `DNSSwitcherOrigServerAddresses` backup key without altering `ServerAddresses`.
+    /// Used when OpenVPN Connect has already disconnected and restored `ServerAddresses` itself.
+    public static func makeCleanedDNSDict(from current: [String: Any]) -> [String: Any]? {
+        guard current[origServersKey] != nil else { return nil }
+        var cleaned = current
+        cleaned.removeValue(forKey: origServersKey)
+        return cleaned
     }
 
     /// Returns an updated DNS dictionary routing `ServerAddresses` to `["127.0.0.1"]` and backing up the originals
@@ -239,69 +284,119 @@ public final class VPNDNSGuard: @unchecked Sendable {
             return
         }
 
-        guard let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/DNS" as CFString) as? [String] else {
-            return
-        }
-
         let now = Date()
         var didModify = false
 
-        for key in keys {
-            let parts = key.split(separator: "/")
-            guard parts.count >= 4 else { continue }
-            let serviceID = String(parts[3])
+        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/DNS" as CFString) as? [String] {
+            for key in keys {
+                let parts = key.split(separator: "/")
+                guard parts.count >= 4 else { continue }
+                let serviceID = String(parts[3])
 
-            if SystemDNSManager.isPhysicalEthernetService(store: store, serviceID: serviceID) {
-                continue
-            }
-
-            guard let dnsDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
-                continue
-            }
-
-            let hasIPv4 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv4" as CFString) != nil
-            let hasIPv6 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv6" as CFString) != nil
-            let hasCatchAllSupplemental: Bool = {
-                guard let domains = dnsDict["SupplementalMatchDomains"] as? [String] else { return false }
-                return domains.contains { domain in
-                    let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return trimmed.isEmpty || trimmed == "*" || trimmed == "."
-                }
-            }()
-            guard hasIPv4 || hasIPv6 || hasCatchAllSupplemental else {
-                continue
-            }
-
-            let vpnDict = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(serviceID)/VPN" as CFString) as? [String: Any]
-            let vpnBundleID = vpnDict?["NEProviderBundleIdentifier"] as? String
-
-            if Self.shouldInterceptVPNService(
-                serviceID: serviceID,
-                isPhysicalEthernet: false,
-                dnsDict: dnsDict,
-                vpnBundleID: vpnBundleID
-            ) {
-                var history = (writeTimestamps[serviceID] ?? []).filter { now.timeIntervalSince($0) < 10.0 }
-                if history.count >= 6 {
-                    fputs("[VPNDNSGuard] Rate-limited writes for \(serviceID)\n", stderr)
-                    writeTimestamps[serviceID] = history
+                if serviceID == Self.dohOverrideServiceID ||
+                   SystemDNSManager.isPhysicalEthernetService(store: store, serviceID: serviceID) {
                     continue
                 }
-                if let patched = Self.makePatchedDNSDict(from: dnsDict) {
-                    if SCDynamicStoreSetValue(store, key as CFString, patched as CFDictionary) {
-                        fputs("[VPNDNSGuard] Routed VPN service \(serviceID) DNS -> 127.0.0.1\n", stderr)
-                        history.append(now)
+
+                guard let dnsDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
+                    continue
+                }
+
+                let hasIPv4 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv4" as CFString) != nil
+                let hasIPv6 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv6" as CFString) != nil
+                let hasCatchAllSupplemental: Bool = {
+                    guard let domains = dnsDict["SupplementalMatchDomains"] as? [String] else { return false }
+                    return domains.contains { domain in
+                        let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return trimmed.isEmpty || trimmed == "*" || trimmed == "."
+                    }
+                }()
+                guard hasIPv4 || hasIPv6 || hasCatchAllSupplemental else {
+                    continue
+                }
+
+                let vpnDict = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(serviceID)/VPN" as CFString) as? [String: Any]
+                let vpnBundleID = vpnDict?["NEProviderBundleIdentifier"] as? String
+
+                if Self.shouldInterceptVPNService(
+                    serviceID: serviceID,
+                    isPhysicalEthernet: false,
+                    dnsDict: dnsDict,
+                    vpnBundleID: vpnBundleID
+                ) {
+                    var history = (writeTimestamps[serviceID] ?? []).filter { now.timeIntervalSince($0) < 10.0 }
+                    if history.count >= 6 {
+                        fputs("[VPNDNSGuard] Rate-limited writes for \(serviceID)\n", stderr)
                         writeTimestamps[serviceID] = history
+                        continue
+                    }
+                    if let patched = Self.makePatchedDNSDict(from: dnsDict) {
+                        if SCDynamicStoreSetValue(store, key as CFString, patched as CFDictionary) {
+                            fputs("[VPNDNSGuard] Routed VPN service \(serviceID) DNS -> 127.0.0.1\n", stderr)
+                            history.append(now)
+                            writeTimestamps[serviceID] = history
+                            didModify = true
+                        } else {
+                            fputs("[VPNDNSGuard] Failed to update \(key)\n", stderr)
+                        }
+                    }
+                } else if let restored = Self.makeRestoredDNSDict(from: dnsDict) {
+                    if SCDynamicStoreSetValue(store, key as CFString, restored as CFDictionary) {
+                        fputs("[VPNDNSGuard] Restored excluded VPN service \(serviceID) DNS\n", stderr)
                         didModify = true
-                    } else {
-                        fputs("[VPNDNSGuard] Failed to update \(key)\n", stderr)
                     }
                 }
-            } else if let restored = Self.makeRestoredDNSDict(from: dnsDict) {
-                if SCDynamicStoreSetValue(store, key as CFString, restored as CFDictionary) {
-                    fputs("[VPNDNSGuard] Restored excluded VPN service \(serviceID) DNS\n", stderr)
-                    didModify = true
+            }
+        }
+
+        // Handle OpenVPN Connect overrides written directly into Setup:/Network/Service/<physical>/DNS.
+        // We MUST NOT mutate Setup:/Network/Service/<physical>/DNS directly because ovpnagent's
+        // MacDNSWatchdog immediately reverts it. Instead, we install a higher-priority catch-all
+        // resolver at State:/Network/Service/com.dnsswitcher.doh/DNS (lower SearchOrder).
+        var needsDoHOverride = false
+        var minOpenVPNSearchOrder = 5000
+
+        if let setupKeys = SCDynamicStoreCopyKeyList(store, "Setup:/Network/Service/.*/DNS" as CFString) as? [String] {
+            for key in setupKeys {
+                guard let setupDNS = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
+                    continue
                 }
+
+                if Self.shouldInterceptOpenVPNSetupDNS(dnsDict: setupDNS) {
+                    needsDoHOverride = true
+                    if let order = setupDNS["SearchOrder"] as? Int, order > 0 {
+                        minOpenVPNSearchOrder = min(minOpenVPNSearchOrder, order)
+                    }
+                }
+
+                // Clean up any stale DNSSwitcherOrigServerAddresses left by older bridge versions
+                if setupDNS["OpenVPNConnectOrigServerAddresses"] == nil,
+                   let cleaned = Self.makeCleanedDNSDict(from: setupDNS) {
+                    _ = SCDynamicStoreSetValue(store, key as CFString, cleaned as CFDictionary)
+                }
+            }
+        }
+
+        if needsDoHOverride {
+            let desiredOrder = min(100, max(1, minOpenVPNSearchOrder - 1))
+            let existing = SCDynamicStoreCopyValue(store, Self.dohOverrideDNSKey as CFString) as? [String: Any]
+            let alreadyInstalled = (existing?["ServerAddresses"] as? [String]) == ["127.0.0.1"] &&
+                (existing?["SupplementalMatchDomains"] as? [String]) == [""] &&
+                (existing?["SupplementalMatchOrders"] as? [Int]) == [desiredOrder] &&
+                (existing?["SearchOrder"] as? Int) == desiredOrder
+            if !alreadyInstalled {
+                let dict = Self.makeDoHOverrideDNSDict(searchOrder: desiredOrder)
+                if SCDynamicStoreSetValue(store, Self.dohOverrideDNSKey as CFString, dict as CFDictionary) {
+                    fputs("[VPNDNSGuard] Installed priority DoH resolver (order=\(desiredOrder)) over OpenVPN Connect\n", stderr)
+                    didModify = true
+                } else {
+                    fputs("[VPNDNSGuard] Failed to install priority DoH resolver\n", stderr)
+                }
+            }
+        } else if SCDynamicStoreCopyValue(store, Self.dohOverrideDNSKey as CFString) != nil {
+            if SCDynamicStoreRemoveValue(store, Self.dohOverrideDNSKey as CFString) {
+                fputs("[VPNDNSGuard] Removed priority DoH resolver\n", stderr)
+                didModify = true
             }
         }
 
@@ -333,20 +428,36 @@ public final class VPNDNSGuard: @unchecked Sendable {
     }
 
     private func restoreAllPatchedServices(store: SCDynamicStore) {
-        guard let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/DNS" as CFString) as? [String] else {
-            return
-        }
         var didModify = false
-        for key in keys {
-            let parts = key.split(separator: "/")
-            let serviceID = parts.count >= 4 ? String(parts[3]) : key
-            guard let dnsDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
-                  let restored = Self.makeRestoredDNSDict(from: dnsDict) else {
-                continue
+        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/DNS" as CFString) as? [String] {
+            for key in keys {
+                let parts = key.split(separator: "/")
+                let serviceID = parts.count >= 4 ? String(parts[3]) : key
+                guard let dnsDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                      let restored = Self.makeRestoredDNSDict(from: dnsDict) else {
+                    continue
+                }
+                if SCDynamicStoreSetValue(store, key as CFString, restored as CFDictionary) {
+                    fputs("[VPNDNSGuard] Restored VPN service \(serviceID) DNS\n", stderr)
+                    didModify = true
+                }
             }
-            if SCDynamicStoreSetValue(store, key as CFString, restored as CFDictionary) {
-                fputs("[VPNDNSGuard] Restored VPN service \(serviceID) DNS\n", stderr)
+        }
+        if SCDynamicStoreCopyValue(store, Self.dohOverrideDNSKey as CFString) != nil {
+            if SCDynamicStoreRemoveValue(store, Self.dohOverrideDNSKey as CFString) {
+                fputs("[VPNDNSGuard] Removed priority DoH resolver\n", stderr)
                 didModify = true
+            }
+        }
+        if let setupKeys = SCDynamicStoreCopyKeyList(store, "Setup:/Network/Service/.*/DNS" as CFString) as? [String] {
+            for key in setupKeys {
+                guard let setupDNS = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
+                    continue
+                }
+                if setupDNS["OpenVPNConnectOrigServerAddresses"] == nil,
+                   let cleaned = Self.makeCleanedDNSDict(from: setupDNS) {
+                    _ = SCDynamicStoreSetValue(store, key as CFString, cleaned as CFDictionary)
+                }
             }
         }
         if didModify {

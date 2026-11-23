@@ -336,7 +336,7 @@ public struct SettingsView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundColor(.orange)
-                            Text("Требуется обновить DoH-мост (v3) выше для применения этой опции.")
+                            Text("Требуется обновить DoH-мост (v\(SystemDNSManager.requiredBridgeVersion)) выше для применения этой опции.")
                                 .font(.caption)
                                 .foregroundColor(.orange)
                         }

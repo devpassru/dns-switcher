@@ -109,7 +109,57 @@ if CommandLine.arguments.contains("--self-test") {
         assert(VPNDNSGuard.isGuardConfigEnabled(from: "enabled") == true)
         assert(VPNDNSGuard.isGuardConfigEnabled(from: "disabled") == false)
         assert(VPNDNSGuard.isGuardConfigEnabled(from: nil) == true)
-        print("[VPNDNSGuard] Pure interception, patching, restore, and config parsing verified")
+
+        // Test OpenVPN Connect Setup DNS override interception, patching, restore, and stale cleanup
+        let ovpnSetupDict: [String: Any] = [
+            "OpenVPNConnectOrigSearchDomains": "OpenVPNConnectDeleteValue",
+            "OpenVPNConnectOrigSearchOrder": "OpenVPNConnectDeleteValue",
+            "OpenVPNConnectOrigServerAddresses": ["127.0.0.1"],
+            "SearchOrder": 5000,
+            "ServerAddresses": ["10.16.5.200"]
+        ]
+        assert(VPNDNSGuard.shouldInterceptOpenVPNSetupDNS(dnsDict: ovpnSetupDict))
+        assert(!VPNDNSGuard.shouldInterceptOpenVPNSetupDNS(dnsDict: ["ServerAddresses": ["10.16.5.200"]]))
+        assert(!VPNDNSGuard.shouldInterceptOpenVPNSetupDNS(dnsDict: [
+            "OpenVPNConnectOrigServerAddresses": ["127.0.0.1"],
+            "ServerAddresses": ["10.16.5.200"],
+            "SupplementalMatchDomains": ["corp.local"]
+        ]))
+        assert(!VPNDNSGuard.shouldInterceptOpenVPNSetupDNS(dnsDict: [
+            "OpenVPNConnectOrigServerAddresses": ["127.0.0.1"],
+            "ServerAddresses": ["198.18.0.2"]
+        ]))
+        let ovpnPatched = VPNDNSGuard.makePatchedDNSDict(from: ovpnSetupDict)
+        assert(ovpnPatched != nil)
+        assert((ovpnPatched?["ServerAddresses"] as? [String]) == ["127.0.0.1"])
+        assert((ovpnPatched?[VPNDNSGuard.origServersKey] as? [String]) == ["10.16.5.200"])
+        assert((ovpnPatched?["OpenVPNConnectOrigServerAddresses"] as? [String]) == ["127.0.0.1"])
+        assert((ovpnPatched?["SearchOrder"] as? Int) == 5000)
+        assert(VPNDNSGuard.shouldInterceptOpenVPNSetupDNS(dnsDict: ovpnPatched!))
+        assert(VPNDNSGuard.makePatchedDNSDict(from: ovpnPatched!) == nil)
+
+        let ovpnRestored = VPNDNSGuard.makeRestoredDNSDict(from: ovpnPatched!)
+        assert((ovpnRestored?["ServerAddresses"] as? [String]) == ["10.16.5.200"])
+        assert(ovpnRestored?[VPNDNSGuard.origServersKey] == nil)
+        assert((ovpnRestored?["OpenVPNConnectOrigServerAddresses"] as? [String]) == ["127.0.0.1"])
+
+        let ovpnAfterDisconnect: [String: Any] = [
+            "ServerAddresses": ["127.0.0.1"],
+            VPNDNSGuard.origServersKey: ["10.16.5.200"]
+        ]
+        let ovpnCleaned = VPNDNSGuard.makeCleanedDNSDict(from: ovpnAfterDisconnect)
+        assert((ovpnCleaned?["ServerAddresses"] as? [String]) == ["127.0.0.1"])
+        assert(ovpnCleaned?[VPNDNSGuard.origServersKey] == nil)
+        assert(VPNDNSGuard.makeCleanedDNSDict(from: ovpnCleaned!) == nil)
+
+        let overrideDict = VPNDNSGuard.makeDoHOverrideDNSDict(searchOrder: 100)
+        assert((overrideDict["ServerAddresses"] as? [String]) == ["127.0.0.1"])
+        assert((overrideDict["SupplementalMatchDomains"] as? [String]) == [""])
+        assert((overrideDict["SupplementalMatchOrders"] as? [Int]) == [100])
+        assert((overrideDict["SupplementalMatchDomainsNoSearch"] as? Int) == 1)
+        assert((overrideDict["SearchOrder"] as? Int) == 100)
+
+        print("[VPNDNSGuard] Pure interception, patching, restore, OpenVPN setup override, and config parsing verified")
 
         // Test AppUpdater semantic version comparison
         assert(AppUpdater.isVersion("v1.7.8", newerThan: "1.7.7"))

@@ -10,7 +10,7 @@ public enum SystemDNSManager {
     public static let fallbackConfigPath = "/tmp/dnsswitcher-fallback-dns.txt"
     public static let vpnGuardConfigPath = "/tmp/dnsswitcher-vpn-guard.txt"
     private static let preservedVPNDNSDefaultsKey = "preservedVPNDNSServers"
-    public static let requiredBridgeVersion = 3
+    public static let requiredBridgeVersion = 6
     public static let bridgeVersionPath = "/Library/Application Support/DNSSwitcher/bridge.version"
 
     private static let cacheLock = NSLock()
@@ -323,13 +323,13 @@ public enum SystemDNSManager {
                 let parts = key.split(separator: "/")
                 guard parts.count >= 4 else { continue }
                 let serviceID = String(parts[3])
-                guard !isPhysicalEthernetService(store: store, serviceID: serviceID),
-                      let setupDNS = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
+                guard let setupDNS = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
                     continue
                 }
                 let isOpenVPNOverride = setupDNS["OpenVPNConnectOrigServerAddresses"] != nil
-                let isActiveTunnel = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv4" as CFString) != nil ||
-                    SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv6" as CFString) != nil
+                let isActiveTunnel = !isPhysicalEthernetService(store: store, serviceID: serviceID) &&
+                    (SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv4" as CFString) != nil ||
+                     SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv6" as CFString) != nil)
                 if isOpenVPNOverride || isActiveTunnel {
                     appendDomains(from: setupDNS)
                 }
@@ -340,10 +340,17 @@ public enum SystemDNSManager {
     }
 
     /// Returns true when macOS global DNS (`State:/Network/Global/DNS`) is active and does not include `127.0.0.1`
-    /// (e.g. a VPN service took over primary DNS priority).
+    /// (e.g. a VPN service took over primary DNS priority) AND our priority DoH resolver is not active.
     public static func isGlobalDNSOverriddenByVPN() -> Bool {
-        guard let store = SCDynamicStoreCreate(nil, "DNSSwitcher" as CFString, nil, nil),
-              let globalDNS = SCDynamicStoreCopyValue(store, "State:/Network/Global/DNS" as CFString) as? [String: Any],
+        guard let store = SCDynamicStoreCreate(nil, "DNSSwitcher" as CFString, nil, nil) else {
+            return false
+        }
+        if let overrideDNS = SCDynamicStoreCopyValue(store, VPNDNSGuard.dohOverrideDNSKey as CFString) as? [String: Any],
+           let overrideServers = overrideDNS["ServerAddresses"] as? [String],
+           overrideServers.contains("127.0.0.1") {
+            return false
+        }
+        guard let globalDNS = SCDynamicStoreCopyValue(store, "State:/Network/Global/DNS" as CFString) as? [String: Any],
               let servers = globalDNS["ServerAddresses"] as? [String],
               !servers.isEmpty else {
             return false
