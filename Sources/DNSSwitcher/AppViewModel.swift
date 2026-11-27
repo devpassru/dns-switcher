@@ -555,7 +555,7 @@ public final class AppViewModel: ObservableObject {
                     var fresh = builtIn
                     fresh.isEnabledInMenuBar = item.isEnabledInMenuBar
                     updatedList.append(fresh)
-                } else {
+                } else if !item.isBuiltIn {
                     var custom = item
                     // Auto-fix tunnelhunt IP if empty
                     if custom.bootstrapIPs.isEmpty && custom.dohHost.lowercased().contains("tunnelhunt.ru") {

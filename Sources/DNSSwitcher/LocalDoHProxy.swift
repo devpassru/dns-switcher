@@ -6,7 +6,7 @@ public final class LocalDoHProxy: @unchecked Sendable {
     public static let shared = LocalDoHProxy()
 
     private let lock = NSLock()
-    private var activeProvider: DNSProvider = DNSProvider.builtInProviders[0]
+    private var activeProvider: DNSProvider? = DNSProvider.builtInProviders.first
     private var allProviders: [DNSProvider] = DNSProvider.builtInProviders
     private var fallbackServer: String = Port53Bridge.defaultFallbackDNSServer
     private var isFallbackEnabled: Bool = true
@@ -71,7 +71,7 @@ public final class LocalDoHProxy: @unchecked Sendable {
 
     public func configure(active: DNSProvider, all: [DNSProvider]) {
         lock.lock()
-        let changed = (self.activeProvider.id != active.id || self.activeProvider.dohURL != active.dohURL)
+        let changed = (self.activeProvider?.id != active.id || self.activeProvider?.dohURL != active.dohURL)
         self.activeProvider = active
         self.allProviders = all
         if changed {
@@ -280,6 +280,17 @@ public final class LocalDoHProxy: @unchecked Sendable {
                     return DNSPacket.withTransactionID(txID, in: vpnReply)
                 }
             }
+        }
+
+        guard let provider = provider else {
+            if fallbackActive,
+               let fbReply = Port53Bridge.sendUDP(query: query, host: fallbackHost, port: 53, timeoutMs: 2000) {
+                let ips = DNSPacket.extractARecords(from: fbReply)
+                logResolution(domain: question.domain, qtype: qtypeStr, source: .fallback, serverName: fallbackHost, latencyMs: 1, ips: ips, success: true)
+                return DNSPacket.withTransactionID(txID, in: fbReply)
+            }
+            logResolution(domain: question.domain, qtype: qtypeStr, source: .error, serverName: "Нет DNS", latencyMs: 1, ips: [], success: false)
+            return DNSPacket.buildFailureResponse(for: query, rcode: 2)
         }
 
         // 2. Check fresh in-memory TTL cache (instant response, <1ms)
@@ -855,7 +866,7 @@ public final class LocalDoHProxy: @unchecked Sendable {
         return false
     }
 
-    private func getSnapshot() -> (DNSProvider, [DNSProvider], String, Bool, [String]) {
+    private func getSnapshot() -> (DNSProvider?, [DNSProvider], String, Bool, [String]) {
         lock.lock()
         defer { lock.unlock() }
         return (activeProvider, allProviders, fallbackServer, isFallbackEnabled, excludedDomains)

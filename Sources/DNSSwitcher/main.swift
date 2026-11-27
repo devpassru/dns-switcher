@@ -192,7 +192,18 @@ if CommandLine.arguments.contains("--self-test") {
             loggedRecords.append(record)
         }
         LocalDoHProxy.shared.setFallbackServer("disabled")
-        LocalDoHProxy.shared.configure(active: DNSProvider.builtInProviders[0], all: DNSProvider.builtInProviders)
+        let sampleProvider = DNSProvider(
+            id: "cloudflare-test",
+            name: "Cloudflare Test",
+            subtitle: "1.1.1.1",
+            dohURL: "https://cloudflare-dns.com/dns-query",
+            dotHost: "cloudflare-dns.com",
+            bootstrapIPs: ["1.1.1.1"],
+            plainDNSSupported: true,
+            websiteURL: "https://1.1.1.1/",
+            isBuiltIn: false
+        )
+        LocalDoHProxy.shared.configure(active: sampleProvider, all: [sampleProvider])
 
         // 1. Initial DoH query (if network available)
         let q1 = DNSPacket.buildAQuery(domain: "example.com", txID: 0x1111)

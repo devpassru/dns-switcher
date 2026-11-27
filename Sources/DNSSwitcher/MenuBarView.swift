@@ -47,6 +47,10 @@ public struct MenuBarView: View {
                 vpnOverrideBanner
             }
 
+            if viewModel.providers.isEmpty {
+                noDNSBanner
+            }
+
             appUpdateBannerIfNeeded
 
             Divider()
@@ -158,7 +162,13 @@ public struct MenuBarView: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 2)
 
-            if visibleProviders.isEmpty {
+            if viewModel.providers.isEmpty {
+                Text("Нет добавленных DNS-серверов.\nДобавьте сервер в Настройках.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+            } else if visibleProviders.isEmpty {
                 Text("Серверы скрыты из меню трея.\nВключите их в Настройках.")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
@@ -258,6 +268,33 @@ public struct MenuBarView: View {
     }
 
     // MARK: - Conflicting Profile Warning
+
+    private var noDNSBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle.fill")
+                .foregroundColor(.blue)
+                .font(.system(size: 13))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("В системе нет DNS-серверов")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("URL можно получить на rungate")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button("Добавить") {
+                onOpenSettings()
+            }
+            .font(.system(size: 11, weight: .medium))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.blue.opacity(0.12))
+        .cornerRadius(6)
+    }
 
     private var conflictingProfileBanner: some View {
         HStack(spacing: 8) {

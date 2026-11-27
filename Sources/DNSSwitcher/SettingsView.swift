@@ -154,8 +154,32 @@ public struct SettingsView: View {
             }
 
             Section {
-                ForEach(viewModel.providers) { provider in
-                    serverRow(provider)
+                if viewModel.providers.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundColor(.blue)
+                            .font(.system(size: 16))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("В системе нет DNS-серверов")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("URL можно получить на rungate")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("Добавить…") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showAddSheet = true
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    ForEach(viewModel.providers) { provider in
+                        serverRow(provider)
+                    }
                 }
             } header: {
                 Text("Список серверов")
