@@ -31,20 +31,19 @@ public struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 8) {
             headerSection
 
-            if viewModel.hasConflictingProfile {
-                conflictingProfileBanner
+            if let issue = viewModel.setupIssue {
+                setupIssueBanner(issue)
+            } else {
+                if viewModel.hasConflictingProfile {
+                    conflictingProfileBanner
+                }
+                if viewModel.isBridgeInstalled && !viewModel.isBridgeUpToDate {
+                    bridgeUpdateBanner
+                }
             }
 
             if viewModel.selectedProviderID != nil, case .unreachable(let reason) = viewModel.activeProviderHealth {
                 activeProviderErrorBanner(reason: reason)
-            }
-
-            if viewModel.isBridgeInstalled && !viewModel.isBridgeUpToDate {
-                bridgeUpdateBanner
-            }
-
-            if viewModel.selectedProviderID != nil && viewModel.isDNSOverriddenByVPN && viewModel.isBridgeUpToDate {
-                vpnOverrideBanner
             }
 
             if viewModel.providers.isEmpty {
@@ -82,14 +81,41 @@ public struct MenuBarView: View {
 
     private var headerSection: some View {
         let isActive = (viewModel.selectedProviderID != nil)
+        let hasIssue = (viewModel.setupIssue != nil)
+        let badgeFill: Color = hasIssue ? .orange : (isActive ? .blue : Color.primary.opacity(0.1))
+        let subtitleText: String = {
+            if viewModel.isVerifyingSetup {
+                return "Проверка DNS…"
+            }
+            if let issue = viewModel.setupIssue {
+                switch issue {
+                case .conflictingProfile:
+                    return "Конфликт профиля DNS"
+                case .bridgeNotRunning:
+                    return "DoH-мост остановлен"
+                case .bridgeOutdated:
+                    return "Требуется обновление моста"
+                case .port53Hijacked:
+                    return "Порт 53 перехвачен"
+                case .systemDNSOverwritten:
+                    return "DNS перехвачен • нажмите Исправить"
+                case .resolverHijacked(_, let isVPN):
+                    return isVPN ? "DNS перехвачен VPN" : "Резолвер перехвачен"
+                case .resolverUnreachable:
+                    return "Резолвер 127.0.0.1 недоступен"
+                }
+            }
+            return viewModel.shortStatusText
+        }()
+
         return HStack(spacing: 10) {
             ZStack {
                 Circle()
-                    .fill(isActive ? Color.blue : Color.primary.opacity(0.1))
+                    .fill(badgeFill)
                     .frame(width: 28, height: 28)
-                Image(nsImage: StatusIcon.image(isActive: isActive, size: 15))
+                Image(nsImage: StatusIcon.image(isActive: isActive || hasIssue, size: 15))
                     .renderingMode(.template)
-                    .foregroundColor(isActive ? .white : .secondary)
+                    .foregroundColor((isActive || hasIssue) ? .white : .secondary)
             }
 
             VStack(alignment: .leading, spacing: 1) {
@@ -100,9 +126,9 @@ public struct MenuBarView: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary.opacity(0.8))
                 }
-                Text(viewModel.shortStatusText)
+                Text(subtitleText)
                     .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(hasIssue ? .orange : .secondary)
                     .lineLimit(1)
             }
 
@@ -372,25 +398,70 @@ public struct MenuBarView: View {
         .cornerRadius(6)
     }
 
-    private var vpnOverrideBanner: some View {
+    @ViewBuilder
+    private func setupIssueBanner(_ issue: DNSSetupIssue) -> some View {
+        switch issue {
+        case .conflictingProfile:
+            conflictingProfileBanner
+        case .bridgeOutdated:
+            bridgeUpdateBanner
+        case .bridgeNotRunning:
+            repairBanner(
+                icon: "exclamationmark.triangle.fill",
+                title: "DoH-мост не запущен",
+                subtitle: "Служба 127.0.0.1:53 остановлена"
+            )
+        case .port53Hijacked(let details):
+            repairBanner(
+                icon: "shield.slash.fill",
+                title: "Порт 53 перехвачен",
+                subtitle: details
+            )
+        case .systemDNSOverwritten(let servers):
+            let desc = servers.isEmpty
+                ? "Настройки DNS сброшены на DHCP"
+                : "Сторонний DNS: \(servers.joined(separator: ", "))"
+            repairBanner(
+                icon: "exclamationmark.triangle.fill",
+                title: "Настройка DNS перехвачена",
+                subtitle: desc
+            )
+        case .resolverHijacked(let activeServers, let isVPN):
+            let list = activeServers.isEmpty ? "в обход 127.0.0.1" : activeServers.joined(separator: ", ")
+            repairBanner(
+                icon: "network.slash",
+                title: isVPN ? "VPN перехватил наш DNS" : "DNS-резолвер перехвачен",
+                subtitle: "Запросы уходят на \(list)"
+            )
+        case .resolverUnreachable:
+            repairBanner(
+                icon: "network.slash",
+                title: "Системный резолвер недоступен",
+                subtitle: "Переустановите приоритетный DoH-маршрут"
+            )
+        }
+    }
+
+    private func repairBanner(icon: String, title: String, subtitle: String) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "network.slash")
+            Image(systemName: icon)
                 .foregroundColor(.orange)
                 .font(.system(size: 13))
             VStack(alignment: .leading, spacing: 1) {
-                Text("VPN использует свой DNS")
+                Text(title)
                     .font(.system(size: 11, weight: .semibold))
-                Text(!viewModel.keepDoHOverVPN
-                     ? "Удержание DoH поверх VPN выключено"
-                     : "Туннель перехватил системный DNS")
+                Text(subtitle)
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                     .lineLimit(2)
             }
             Spacer()
-            if !viewModel.keepDoHOverVPN {
-                Button("Включить") {
-                    viewModel.keepDoHOverVPN = true
+            if viewModel.isRepairingSetup {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Button("Исправить") {
+                    viewModel.repairDNSSetup()
                 }
                 .font(.system(size: 11, weight: .medium))
                 .buttonStyle(.borderedProminent)
@@ -399,7 +470,7 @@ public struct MenuBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.12))
+        .background(Color.orange.opacity(0.14))
         .cornerRadius(6)
     }
 

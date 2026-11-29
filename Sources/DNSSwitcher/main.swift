@@ -159,7 +159,163 @@ if CommandLine.arguments.contains("--self-test") {
         assert((overrideDict["SupplementalMatchDomainsNoSearch"] as? Int) == 1)
         assert((overrideDict["SearchOrder"] as? Int) == 100)
 
+        // Test VPNDNSGuard v7 order computation & BlancVPN interception
+        assert(VPNDNSGuard.effectiveMinOrder(in: ["SearchOrder": 5000, "SupplementalMatchOrders": [200, 300]]) == 200)
+        assert(VPNDNSGuard.effectiveMinOrder(in: ["SearchOrder": 0]) == nil)
+        assert(VPNDNSGuard.computeOverrideOrder(minObservedOrder: 5000) == 100)
+        assert(VPNDNSGuard.computeOverrideOrder(minObservedOrder: 50) == 49)
+        assert(VPNDNSGuard.computeOverrideOrder(minObservedOrder: 1) == 1)
+        assert(VPNDNSGuard.shouldInterceptVPNService(
+            serviceID: "8A974520-A525-460A-8AD2-A44EF4C66D17",
+            isPhysicalEthernet: false,
+            dnsDict: ["ServerAddresses": ["10.12.0.1"], "SupplementalMatchDomains": [""], "SupplementalMatchOrders": [100000]],
+            vpnBundleID: "com.blancvpn.app.WGNetworkExtension"
+        ))
+        assert(!VPNDNSGuard.shouldInterceptVPNService(
+            serviceID: "7D24A13C-E55C-4EB6-964D-C1491A8579D1",
+            isPhysicalEthernet: false,
+            dnsDict: ["ServerAddresses": ["198.18.0.1"]],
+            vpnBundleID: "com.databridges.privacy.v2RayTun"
+        ))
+
         print("[VPNDNSGuard] Pure interception, patching, restore, OpenVPN setup override, and config parsing verified")
+
+        // Test LocalDoHProxy FakeIP filtering & canary probe handling
+        assert(LocalDoHProxy.filterValidBootstrapIPs(["198.18.0.2", "172.19.0.2", "127.0.0.1", "94.140.14.14", "94.140.14.14"]) == ["94.140.14.14"])
+        assert(LocalDoHProxy.isHealthProbeDomain("probe-abc123.dnsswitcher.internal"))
+        assert(LocalDoHProxy.isHealthProbeDomain("dnsswitcher.internal."))
+        assert(!LocalDoHProxy.isHealthProbeDomain("example.com"))
+
+        // Test scutil --dns parser & setup issue classification
+        let blancHijackScutil = """
+        DNS configuration
+
+        resolver #1
+          search domain[0] : lan
+          nameserver[0] : 127.0.0.1
+          flags    : Request A records, Request AAAA records
+          reach    : 0x00030002 (Reachable,Local Address,Directly Reachable Address)
+
+        resolver #2
+          nameserver[0] : 10.12.0.1
+          if_index : 20 (utun4)
+          flags    : Supplemental, Request A records
+          reach    : 0x00000002 (Reachable)
+          order    : 100000
+
+        DNS configuration (for scoped queries)
+
+        resolver #1
+          nameserver[0] : 127.0.0.1
+          if_index : 14 (en0)
+          reach    : 0x00000000 (Not Reachable)
+        """
+        let hijackedParsed = SystemDNSManager.parseScutilDNS(blancHijackScutil)
+        assert(hijackedParsed.effectiveCatchAllResolver?.index == 2)
+        assert(hijackedParsed.effectiveCatchAllResolver?.nameservers == ["10.12.0.1"])
+        assert(SystemDNSManager.classifySetupIssue(from: DNSSetupVerificationResult(
+            isBridgeRunning: true,
+            isBridgeUpToDate: true,
+            port53ReachedOurProxy: true,
+            systemResolverReachedOurProxy: false,
+            hasConflictingProfile: false,
+            currentSystemServers: ["127.0.0.1"],
+            scutilInspection: hijackedParsed,
+            isVPNActive: true
+        )) == .resolverHijacked(activeServers: ["10.12.0.1"], isVPNActive: true))
+
+        let blancFixedScutil = """
+        DNS configuration
+
+        resolver #1
+          search domain[0] : lan
+          nameserver[0] : 127.0.0.1
+          flags    : Request A records, Request AAAA records
+          reach    : 0x00030002 (Reachable,Local Address,Directly Reachable Address)
+
+        resolver #2
+          nameserver[0] : 127.0.0.1
+          flags    : Supplemental, Request A records, Request AAAA records
+          reach    : 0x00030002 (Reachable,Local Address,Directly Reachable Address)
+          order    : 100
+
+        resolver #3
+          nameserver[0] : 10.12.0.1
+          if_index : 20 (utun4)
+          flags    : Supplemental, Request A records
+          reach    : 0x00000002 (Reachable)
+          order    : 100000
+        """
+        let fixedParsed = SystemDNSManager.parseScutilDNS(blancFixedScutil)
+        assert(fixedParsed.effectiveCatchAllResolver?.index == 2)
+        assert(fixedParsed.effectiveCatchAllResolver?.nameservers == ["127.0.0.1"])
+        assert(SystemDNSManager.classifySetupIssue(from: DNSSetupVerificationResult(
+            isBridgeRunning: true,
+            isBridgeUpToDate: true,
+            port53ReachedOurProxy: true,
+            systemResolverReachedOurProxy: true,
+            hasConflictingProfile: false,
+            currentSystemServers: ["127.0.0.1"],
+            scutilInspection: fixedParsed,
+            isVPNActive: true
+        )) == nil)
+
+        let unreachableUtunScutil = """
+        DNS configuration
+
+        resolver #1
+          nameserver[0] : 127.0.0.1
+          if_index : 20 (utun4)
+          flags    : Supplemental, Request A records
+          reach    : 0x00000000 (Not Reachable)
+          order    : 100000
+        """
+        let unreachableParsed = SystemDNSManager.parseScutilDNS(unreachableUtunScutil)
+        assert(SystemDNSManager.classifySetupIssue(from: DNSSetupVerificationResult(
+            isBridgeRunning: true,
+            isBridgeUpToDate: true,
+            port53ReachedOurProxy: true,
+            systemResolverReachedOurProxy: false,
+            hasConflictingProfile: false,
+            currentSystemServers: ["127.0.0.1"],
+            scutilInspection: unreachableParsed,
+            isVPNActive: true
+        )) == .resolverUnreachable)
+
+        assert(SystemDNSManager.classifySetupIssue(from: DNSSetupVerificationResult(
+            isBridgeRunning: true,
+            isBridgeUpToDate: true,
+            port53ReachedOurProxy: true,
+            systemResolverReachedOurProxy: false,
+            hasConflictingProfile: false,
+            currentSystemServers: ["192.168.1.1"],
+            scutilInspection: fixedParsed,
+            isVPNActive: false
+        )) == .systemDNSOverwritten(currentServers: ["192.168.1.1"]))
+
+        assert(SystemDNSManager.classifySetupIssue(from: DNSSetupVerificationResult(
+            isBridgeRunning: true,
+            isBridgeUpToDate: true,
+            port53ReachedOurProxy: false,
+            systemResolverReachedOurProxy: false,
+            hasConflictingProfile: false,
+            currentSystemServers: ["127.0.0.1"],
+            scutilInspection: fixedParsed,
+            isVPNActive: false
+        )) == .port53Hijacked(details: "Порт 127.0.0.1:53 не перенаправляет запросы в AI DNS"))
+
+        assert(SystemDNSManager.classifySetupIssue(from: DNSSetupVerificationResult(
+            isBridgeRunning: true,
+            isBridgeUpToDate: false,
+            port53ReachedOurProxy: false,
+            systemResolverReachedOurProxy: false,
+            hasConflictingProfile: true,
+            currentSystemServers: ["127.0.0.1"],
+            scutilInspection: fixedParsed,
+            isVPNActive: false
+        )) == .conflictingProfile)
+
+        print("[DNSSetupVerification] scutil --dns parser & setup issue classification verified")
 
         // Test AppUpdater semantic version comparison
         assert(AppUpdater.isVersion("v1.7.8", newerThan: "1.7.7"))
@@ -243,6 +399,16 @@ if CommandLine.arguments.contains("--self-test") {
             assert(loggedRecords.last?.source == .error)
             print("[Resolution] Disabled fallback verified: returned SERVFAIL (RCODE \(rcode))")
         }
+
+        // 4. Canary probe query must return 127.0.53.1 with TTL 0 without polluting loggedRecords
+        let loggedCountBeforeProbe = loggedRecords.count
+        let probeQuery = DNSPacket.buildAQuery(domain: "probe-selftest.dnsswitcher.internal", txID: 0x4444)
+        let probeReply = await LocalDoHProxy.shared.resolveDNSQuery(probeQuery)
+        assert(probeReply != nil)
+        assert(DNSPacket.transactionID(of: probeReply!) == 0x4444)
+        assert(DNSPacket.extractARecords(from: probeReply!) == [LocalDoHProxy.healthProbeExpectedIP])
+        assert(loggedRecords.count == loggedCountBeforeProbe, "Canary probe should not be logged to history")
+        print("[Canary Probe] Internal dnsswitcher.internal probe verified -> \(LocalDoHProxy.healthProbeExpectedIP)")
 
         for provider in DNSProvider.builtInProviders {
             let health = await LocalDoHProxy.shared.checkProviderHealth(provider)
@@ -350,6 +516,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] providerID in
                 self?.updateStatusBarButton(providerID: providerID)
+            }
+            .store(in: &cancellables)
+
+        viewModel.$setupIssue
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.repositionPanelIfVisible()
+                self?.updateStatusBarButton(providerID: self?.viewModel.selectedProviderID)
+            }
+            .store(in: &cancellables)
+
+        viewModel.$isBridgeUpToDate
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.repositionPanelIfVisible()
             }
             .store(in: &cancellables)
     }
@@ -488,6 +669,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel() {
         guard let button = statusItem.button, let buttonWindow = button.window else { return }
+        positionPanel(under: button, in: buttonWindow)
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        lastOpenTimestamp = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.panel.isVisible else { return }
+            self.startGlobalEventMonitor()
+        }
+
+        Task { [weak self] in
+            await self?.viewModel.checkSetupOnTrayOpen()
+        }
+    }
+
+    private func repositionPanelIfVisible() {
+        guard panel?.isVisible == true,
+              let button = statusItem?.button,
+              button.window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.panel.isVisible,
+                  let btn = self.statusItem.button,
+                  let win = btn.window else { return }
+            self.positionPanel(under: btn, in: win)
+        }
+    }
+
+    private func positionPanel(under button: NSStatusBarButton, in buttonWindow: NSWindow) {
         let buttonBoundsInWindow = button.convert(button.bounds, to: nil)
         let buttonScreenRect = buttonWindow.convertToScreen(buttonBoundsInWindow)
 
@@ -505,18 +714,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let y = screenVisibleFrame.maxY - panelSize.height - 1
 
         panel.setFrame(NSRect(x: round(x), y: round(y), width: panelSize.width, height: panelSize.height), display: true)
-        panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-
-        lastOpenTimestamp = ProcessInfo.processInfo.systemUptime
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.panel.isVisible else { return }
-            self.startGlobalEventMonitor()
-        }
-
-        Task { [weak self] in
-            self?.viewModel.refreshSystemState()
-        }
     }
 
     private func closePanel() {

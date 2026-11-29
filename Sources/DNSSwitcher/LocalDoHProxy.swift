@@ -4,6 +4,28 @@ import Network
 
 public final class LocalDoHProxy: @unchecked Sendable {
     public static let shared = LocalDoHProxy()
+    public static let healthProbeDomainSuffix = "dnsswitcher.internal"
+    public static let healthProbeExpectedIP = "127.0.53.1"
+
+    public static func isHealthProbeDomain(_ domain: String) -> Bool {
+        let clean = domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        guard !clean.isEmpty else { return false }
+        return clean == healthProbeDomainSuffix || clean.hasSuffix("." + healthProbeDomainSuffix)
+    }
+
+    public static func filterValidBootstrapIPs(_ ips: [String]) -> [String] {
+        var result: [String] = []
+        for raw in ips {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard SystemDNSManager.isValidNonLoopbackIPv4(trimmed),
+                  !VPNDNSGuard.isFakeIPAddress(trimmed),
+                  !result.contains(trimmed) else {
+                continue
+            }
+            result.append(trimmed)
+        }
+        return result
+    }
 
     private let lock = NSLock()
     private var activeProvider: DNSProvider? = DNSProvider.builtInProviders.first
@@ -42,6 +64,8 @@ public final class LocalDoHProxy: @unchecked Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.waitsForConnectivity = false
         config.httpShouldUsePipelining = true
+        // Never route DoH upstream calls through a VPN client's local HTTP/SOCKS proxy (e.g. BlancVPN Xray)
+        config.connectionProxyDictionary = [:]
         return config
     }
 
@@ -51,13 +75,21 @@ public final class LocalDoHProxy: @unchecked Sendable {
 
     /// Drops existing HTTP/2 connection pool and cached network IPs upon network topology changes (e.g. VPN on/off).
     public func resetNetworkConnections() {
+        let now = Date()
         lock.lock()
         let oldSession = self.urlSession
         self.urlSession = URLSession(configuration: Self.makeSessionConfiguration())
         self.inFlightRequests.removeAll()
         self.cachedSystemServers = nil
         self.cachedVPNSearchDomains = nil
-        self.dynamicBootstrapCache.removeAll()
+        // Preserve valid non-FakeIP bootstrap entries so providers with empty static bootstrapIPs
+        // (e.g. dns.rungate.ru) survive VPN connect/disconnect without cold-lookup failures.
+        self.dynamicBootstrapCache = self.dynamicBootstrapCache.compactMapValues { entry in
+            guard entry.expiresAt > now else { return nil }
+            let cleanIPs = Self.filterValidBootstrapIPs(entry.ips)
+            guard !cleanIPs.isEmpty else { return nil }
+            return DynamicBootstrapEntry(ips: cleanIPs, expiresAt: entry.expiresAt)
+        }
         self.cache.removeAll()
         lock.unlock()
         oldSession.invalidateAndCancel()
@@ -216,6 +248,12 @@ public final class LocalDoHProxy: @unchecked Sendable {
             } else {
                 return DNSPacket.buildFailureResponse(for: query, rcode: 2)
             }
+        }
+
+        // 0. Internal canary probe check (used by tray-open verification without polluting history)
+        if Self.isHealthProbeDomain(question.domain) {
+            return DNSPacket.synthesizeBootstrapResponse(for: query, ipv4List: [Self.healthProbeExpectedIP], ttl: 0)
+                ?? DNSPacket.buildFailureResponse(for: query, rcode: 2)
         }
 
         let qtypeStr = DNSPacket.qtypeName(for: question.qtype)
@@ -470,36 +508,58 @@ public final class LocalDoHProxy: @unchecked Sendable {
         guard !cleanDomain.isEmpty else { return [] }
 
         lock.lock()
-        if let cached = dynamicBootstrapCache[cleanDomain], cached.expiresAt > Date(), !cached.ips.isEmpty {
-            let ips = cached.ips
-            lock.unlock()
-            return ips
+        if let cached = dynamicBootstrapCache[cleanDomain], cached.expiresAt > Date() {
+            let cleanCached = Self.filterValidBootstrapIPs(cached.ips)
+            if !cleanCached.isEmpty {
+                lock.unlock()
+                return cleanCached
+            }
         }
         lock.unlock()
 
         let aQuery = DNSPacket.buildAQuery(domain: cleanDomain)
+        let bootstrapIPs = Set(providers.flatMap { $0.bootstrapIPs })
 
-        // 1. Resolve via system/VPN/DHCP DNS servers (router DNS)
-        if let reply = resolveViaSystemDNS(query: aQuery, fallbackHost: fallbackHost, providers: providers) {
-            let ips = DNSPacket.extractARecords(from: reply)
-            if !ips.isEmpty {
-                let ttl = max(1800, DNSPacket.extractMinTTL(from: reply, defaultTTL: 3600))
-                lock.lock()
-                dynamicBootstrapCache[cleanDomain] = DynamicBootstrapEntry(ips: ips, expiresAt: Date().addingTimeInterval(Double(ttl)))
-                lock.unlock()
-                return ips
+        func cacheAndReturn(_ rawIPs: [String], ttl: UInt32) -> [String]? {
+            let ips = Self.filterValidBootstrapIPs(rawIPs)
+            guard !ips.isEmpty else { return nil }
+            let clampedTTL = max(1800, ttl)
+            lock.lock()
+            dynamicBootstrapCache[cleanDomain] = DynamicBootstrapEntry(ips: ips, expiresAt: Date().addingTimeInterval(Double(clampedTTL)))
+            lock.unlock()
+            return ips
+        }
+
+        // 1. Prefer physical interface DHCP DNS first to avoid VPN FakeDNS / tunnel loops
+        let dhcpServer = SystemDNSManager.detectDHCPDNSServer()
+        if let dhcp = dhcpServer, !bootstrapIPs.contains(dhcp), !VPNDNSGuard.isFakeIPAddress(dhcp),
+           let reply = Port53Bridge.sendUDP(query: aQuery, host: dhcp, port: 53, timeoutMs: 700),
+           reply.count >= 12, (reply[3] & 0x0F) == 0 {
+            let ttl = DNSPacket.extractMinTTL(from: reply, defaultTTL: 3600)
+            if let valid = cacheAndReturn(DNSPacket.extractARecords(from: reply), ttl: ttl) {
+                return valid
             }
         }
 
-        // 2. Emergency fallback rescue for the DoH server itself (77.88.8.8, 1.1.1.1, 8.8.8.8)
+        // 2. Try remaining system/VPN/fallback DNS servers, rejecting FakeIPs
+        let candidates = getSystemAndVPNDNSServers(fallbackHost: fallbackHost, providers: providers)
+            .filter { $0 != dhcpServer && !VPNDNSGuard.isFakeIPAddress($0) }
+        for server in candidates {
+            if let reply = Port53Bridge.sendUDP(query: aQuery, host: server, port: 53, timeoutMs: 700),
+               reply.count >= 12, (reply[3] & 0x0F) == 0 {
+                let ttl = DNSPacket.extractMinTTL(from: reply, defaultTTL: 3600)
+                if let valid = cacheAndReturn(DNSPacket.extractARecords(from: reply), ttl: ttl) {
+                    return valid
+                }
+            }
+        }
+
+        // 3. Emergency fallback rescue for the DoH server itself (77.88.8.8, 1.1.1.1, 8.8.8.8)
         for rescueIP in ["77.88.8.8", "1.1.1.1", "8.8.8.8"] {
-            if let reply = Port53Bridge.sendUDP(query: aQuery, host: rescueIP, port: 53, timeoutMs: 1500) {
-                let ips = DNSPacket.extractARecords(from: reply)
-                if !ips.isEmpty {
-                    lock.lock()
-                    dynamicBootstrapCache[cleanDomain] = DynamicBootstrapEntry(ips: ips, expiresAt: Date().addingTimeInterval(3600))
-                    lock.unlock()
-                    return ips
+            if let reply = Port53Bridge.sendUDP(query: aQuery, host: rescueIP, port: 53, timeoutMs: 1000),
+               reply.count >= 12, (reply[3] & 0x0F) == 0 {
+                if let valid = cacheAndReturn(DNSPacket.extractARecords(from: reply), ttl: 3600) {
+                    return valid
                 }
             }
         }
@@ -515,9 +575,11 @@ public final class LocalDoHProxy: @unchecked Sendable {
     }
 
     private func saveDynamicBootstrapIP(host: String, ip: String) {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SystemDNSManager.isValidNonLoopbackIPv4(trimmed), !VPNDNSGuard.isFakeIPAddress(trimmed) else { return }
         lock.lock()
         defer { lock.unlock() }
-        dynamicBootstrapCache[host.lowercased()] = DynamicBootstrapEntry(ips: [ip], expiresAt: Date().addingTimeInterval(3600))
+        dynamicBootstrapCache[host.lowercased()] = DynamicBootstrapEntry(ips: [trimmed], expiresAt: Date().addingTimeInterval(3600))
     }
 
     private func getCachedBootstrapIP(for host: String) -> String? {

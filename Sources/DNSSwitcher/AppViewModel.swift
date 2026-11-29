@@ -33,6 +33,15 @@ public final class AppViewModel: ObservableObject {
         }
     }
     @Published public var isDNSOverriddenByVPN: Bool = false
+    @Published public var dnsEnabledByUser: Bool = false {
+        didSet {
+            UserDefaults.standard.set(dnsEnabledByUser, forKey: dnsEnabledByUserKey)
+        }
+    }
+    @Published public var setupIssue: DNSSetupIssue? = nil
+    @Published public var isVerifyingSetup: Bool = false
+    @Published public var isRepairingSetup: Bool = false
+    @Published public var lastSetupCheckPassed: Bool = false
     @Published public var fallbackOption: FallbackDNSOption = .system {
         didSet {
             UserDefaults.standard.set(fallbackOption.rawValue, forKey: fallbackOptionKey)
@@ -94,10 +103,16 @@ public final class AppViewModel: ObservableObject {
     private let customFallbackIPKey = "customFallbackDNSIP"
     private let excludedDomainsKey = "excludedDNSDomains"
     private let keepDoHOverVPNKey = "keepDoHOverVPN"
+    private let dnsEnabledByUserKey = "dnsEnabledByUser"
 
     public init() {
         loadProviders()
         loadExcludedDomains()
+        if UserDefaults.standard.object(forKey: dnsEnabledByUserKey) != nil {
+            self.dnsEnabledByUser = UserDefaults.standard.bool(forKey: dnsEnabledByUserKey)
+        } else {
+            self.dnsEnabledByUser = SystemDNSManager.currentSystemDNSServers().contains("127.0.0.1")
+        }
         self.autoFailoverEnabled = UserDefaults.standard.bool(forKey: "autoFailoverEnabled")
         self.alwaysShowInDock = UserDefaults.standard.bool(forKey: "alwaysShowInDock")
         applyDockPolicy()
@@ -200,7 +215,13 @@ public final class AppViewModel: ObservableObject {
         SystemDNSManager.clearCaches()
         LocalDoHProxy.shared.resetNetworkConnections()
 
-        guard let active = self.activeProvider else {
+        let intendedProvider: DNSProvider? = activeProvider ?? {
+            guard dnsEnabledByUser else { return nil }
+            let savedID = UserDefaults.standard.string(forKey: lastProviderKey)
+            return providers.first(where: { $0.id == savedID }) ?? providers.first
+        }()
+
+        guard let active = intendedProvider else {
             refreshSystemState()
             return
         }
@@ -210,7 +231,7 @@ public final class AppViewModel: ObservableObject {
         }
 
         let actual = SystemDNSManager.currentSystemDNSServers()
-        if !actual.contains("127.0.0.1") {
+        if !actual.contains("127.0.0.1") && (Port53Bridge.isBridgeRunning() || dnsEnabledByUser) {
             preserveCurrentVPNDNSIfActive(currentServers: actual)
             // Re-apply 127.0.0.1 asynchronously so MainActor is not blocked by subprocess
             Task.detached(priority: .userInitiated) {
@@ -229,6 +250,11 @@ public final class AppViewModel: ObservableObject {
             }
         } else {
             refreshSystemState()
+        }
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            await self?.checkSetupOnTrayOpen()
         }
     }
 
@@ -268,8 +294,23 @@ public final class AppViewModel: ObservableObject {
             selectedProviderID = matched.id
             activeModeText = "Активен IPv4 • \(matched.name)"
             statusMessage = "Прямой DNS: \(currentServers.joined(separator: ", "))"
+            setupIssue = nil
+        } else if dnsEnabledByUser, !providers.isEmpty {
+            let savedID = UserDefaults.standard.string(forKey: lastProviderKey)
+            let intended = providers.first(where: { $0.id == savedID }) ?? providers.first
+            selectedProviderID = intended?.id
+            if let intended = intended {
+                LocalDoHProxy.shared.configure(active: intended, all: providers)
+            }
+            setupIssue = .systemDNSOverwritten(currentServers: currentServers)
+            activeModeText = "DNS перехвачен • требуется исправление"
+            statusMessage = currentServers.isEmpty
+                ? "Системный DNS сброшен на DHCP"
+                : "Сторонний DNS перехватил настройки: \(currentServers.joined(separator: ", "))"
         } else {
             selectedProviderID = nil
+            setupIssue = nil
+            lastSetupCheckPassed = false
             if currentServers.isEmpty {
                 activeModeText = "Системный DNS (DHCP роутера)"
             } else {
@@ -278,9 +319,154 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
+    public func checkSetupOnTrayOpen() async {
+        refreshSystemState()
+
+        let isPlainIPv4Mode = activeProvider.map {
+            !isBridgeInstalled && !$0.bootstrapIPs.isEmpty && SystemDNSManager.currentSystemDNSServers().first == $0.bootstrapIPs.first
+        } ?? false
+        guard (dnsEnabledByUser || selectedProviderID != nil), !isPlainIPv4Mode else {
+            setupIssue = nil
+            lastSetupCheckPassed = false
+            return
+        }
+        guard !isVerifyingSetup && !isRepairingSetup else { return }
+
+        isVerifyingSetup = true
+        defer { isVerifyingSetup = false }
+
+        let result = await SystemDNSManager.verifyDNSSetup()
+        isBridgeInstalled = result.isBridgeRunning
+        isBridgeUpToDate = result.isBridgeRunning && result.isBridgeUpToDate
+        hasConflictingProfile = result.hasConflictingProfile
+
+        let issue = SystemDNSManager.classifySetupIssue(from: result)
+        setupIssue = issue
+        lastSetupCheckPassed = (issue == nil)
+
+        switch issue {
+        case .none:
+            isDNSOverriddenByVPN = false
+            if let provider = activeProvider {
+                if result.isVPNActive {
+                    activeModeText = "Активен DoH • \(provider.name) (VPN активен)"
+                    statusMessage = "DoH 127.0.0.1 проверен и работает поверх VPN"
+                } else {
+                    activeModeText = "Активен DoH • \(provider.name)"
+                    statusMessage = "Трафик DNS зашифрован и проверен (DoH 127.0.0.1)"
+                }
+            }
+        case .conflictingProfile:
+            isDNSOverriddenByVPN = false
+            activeModeText = "Конфликт профиля DNS"
+            statusMessage = "Активен сторонний профиль DNS (.mobileconfig)"
+        case .bridgeNotRunning:
+            isDNSOverriddenByVPN = false
+            activeModeText = "DoH-мост не запущен"
+            statusMessage = "Служба DoH-моста 127.0.0.1:53 остановлена"
+        case .bridgeOutdated:
+            isDNSOverriddenByVPN = result.isVPNActive
+            activeModeText = "Требуется обновление DoH-моста"
+            statusMessage = "Обновите DoH-мост до v\(SystemDNSManager.requiredBridgeVersion) для совместимости с VPN"
+        case .port53Hijacked(let details):
+            isDNSOverriddenByVPN = false
+            activeModeText = "Порт 53 перехвачен"
+            statusMessage = details
+        case .systemDNSOverwritten(let servers):
+            isDNSOverriddenByVPN = false
+            activeModeText = "DNS перехвачен • требуется исправление"
+            statusMessage = servers.isEmpty
+                ? "Настройки DNS сброшены на DHCP"
+                : "Сторонний DNS перехватил настройки: \(servers.joined(separator: ", "))"
+        case .resolverHijacked(let activeServers, let isVPN):
+            isDNSOverriddenByVPN = isVPN
+            activeModeText = isVPN ? "DoH перехвачен VPN" : "Системный резолвер перехвачен"
+            let list = activeServers.isEmpty ? "другой резолвер" : activeServers.joined(separator: ", ")
+            statusMessage = "Запросы уходят мимо AI DNS (\(list))"
+        case .resolverUnreachable:
+            isDNSOverriddenByVPN = result.isVPNActive
+            activeModeText = "Резолвер DNS недоступен"
+            statusMessage = "Системный резолвер 127.0.0.1 недоступен в текущем сетевом профиле"
+        }
+    }
+
+    public func repairDNSSetup() {
+        guard !isRepairingSetup else { return }
+
+        let savedID = UserDefaults.standard.string(forKey: lastProviderKey)
+        let targetProvider = activeProvider
+            ?? providers.first(where: { $0.id == savedID })
+            ?? providers.first(where: { $0.isEnabledInMenuBar })
+            ?? providers.first
+
+        guard let target = targetProvider else {
+            statusMessage = "Добавьте DNS-сервер в Настройках"
+            return
+        }
+
+        isRepairingSetup = true
+        statusMessage = "Восстановление настройки DoH…"
+
+        Task {
+            defer { self.isRepairingSetup = false }
+
+            SystemDNSManager.clearCaches()
+            LocalDoHProxy.shared.clearCache()
+            LocalDoHProxy.shared.resetNetworkConnections()
+            LocalDoHProxy.shared.startIfNeeded()
+            LocalDoHProxy.shared.configure(active: target, all: self.providers)
+            UserDefaults.standard.set(target.id, forKey: self.lastProviderKey)
+
+            let needBridgeInstall = await Task.detached(priority: .userInitiated) {
+                !Port53Bridge.isBridgeRunning()
+                    || !SystemDNSManager.isBridgeBinaryUpToDate()
+                    || !SystemDNSManager.probeDirectPort53Canary()
+            }.value
+
+            if needBridgeInstall {
+                let installResult = await Task.detached(priority: .userInitiated) {
+                    SystemDNSManager.installPort53BridgeDaemon()
+                }.value
+                for _ in 0..<10 {
+                    if Port53Bridge.isBridgeRunning() { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if case .failure(let err) = installResult, !Port53Bridge.isBridgeRunning() {
+                    self.statusMessage = "Не удалось восстановить DoH-мост: \(err.localizedDescription)"
+                    await self.checkSetupOnTrayOpen()
+                    return
+                }
+            }
+
+            if !self.keepDoHOverVPN {
+                self.keepDoHOverVPN = true
+            } else {
+                SystemDNSManager.setVPNDNSGuardEnabled(true)
+            }
+
+            self.dnsEnabledByUser = true
+            self.selectedProviderID = target.id
+
+            await Task.detached(priority: .userInitiated) {
+                SystemDNSManager.setSystemDNS(servers: ["127.0.0.1"])
+                SystemDNSManager.flushDNSCache()
+            }.value
+
+            // Allow VPNDNSGuard & mDNSResponder to settle before verifying
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            await self.checkSetupOnTrayOpen()
+            if self.setupIssue == nil {
+                self.statusMessage = "Настройка DNS восстановлена и работает (\(target.name))"
+            }
+        }
+    }
+
     public func selectProvider(_ provider: DNSProvider) {
         LocalDoHProxy.shared.configure(active: provider, all: providers)
         UserDefaults.standard.set(provider.id, forKey: lastProviderKey)
+        dnsEnabledByUser = true
+        setupIssue = nil
+        SystemDNSManager.setVPNDNSGuardEnabled(keepDoHOverVPN)
 
         // Check if our 127.0.0.1:53 bridge is active
         if Port53Bridge.isBridgeRunning() {
@@ -293,6 +479,10 @@ public final class AppViewModel: ObservableObject {
             statusMessage = ok
                 ? "Переключено на \(provider.name) (DoH)"
                 : "Ошибка применения настроек сети"
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                await self?.checkSetupOnTrayOpen()
+            }
             return
         }
 
@@ -311,12 +501,15 @@ public final class AppViewModel: ObservableObject {
 
             let bridgeReady = Port53Bridge.isBridgeRunning()
             self.isBridgeInstalled = bridgeReady
+            self.isBridgeUpToDate = bridgeReady && SystemDNSManager.isBridgeBinaryUpToDate()
 
             if bridgeReady {
                 _ = SystemDNSManager.setSystemDNS(servers: ["127.0.0.1"])
                 self.selectedProviderID = provider.id
                 self.activeModeText = "Активен DoH • \(provider.name)"
                 self.statusMessage = "DoH-мост установлен! Активен \(provider.name)"
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                await self.checkSetupOnTrayOpen()
             } else if provider.plainDNSSupported && !provider.bootstrapIPs.isEmpty {
                 // Fallback to plain IPv4 DNS if user cancelled password prompt and provider supports plain port 53
                 let ips = Array(provider.bootstrapIPs.prefix(2))
@@ -335,6 +528,10 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func disableCustomDNS() {
+        dnsEnabledByUser = false
+        setupIssue = nil
+        lastSetupCheckPassed = false
+        isDNSOverriddenByVPN = false
         _ = SystemDNSManager.resetToSystemDefault()
         LocalDoHProxy.shared.clearCache()
         selectedProviderID = nil
@@ -377,6 +574,9 @@ public final class AppViewModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 300_000_000)
             self.isBridgeInstalled = Port53Bridge.isBridgeRunning()
             self.isBridgeUpToDate = self.isBridgeInstalled && SystemDNSManager.isBridgeBinaryUpToDate()
+            self.dnsEnabledByUser = false
+            self.setupIssue = nil
+            self.lastSetupCheckPassed = false
             self.selectedProviderID = nil
             self.activeModeText = "Системный DNS (DHCP роутера)"
             self.statusMessage = "DoH-мост удалён, восстановлен системный DNS"
@@ -539,7 +739,8 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func handleAppTermination() {
-        if resetDNSOnQuit && selectedProviderID != nil {
+        if resetDNSOnQuit && (selectedProviderID != nil || dnsEnabledByUser) {
+            dnsEnabledByUser = false
             SystemDNSManager.resetToSystemDefault()
         }
     }

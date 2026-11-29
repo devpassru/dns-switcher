@@ -27,7 +27,6 @@ public final class VPNDNSGuard: @unchecked Sendable {
     private var notifyToken: Int32 = 0
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
-    private var writeTimestamps: [String: [Date]] = [:]
     private var isStarted = false
 
     private init() {}
@@ -120,8 +119,28 @@ public final class VPNDNSGuard: @unchecked Sendable {
         return currentAddrs.contains { SystemDNSManager.isValidNonLoopbackIPv4($0) }
     }
 
+    /// Extracts the smallest positive order from `SearchOrder` and `SupplementalMatchOrders` in a DNS dictionary.
+    public static func effectiveMinOrder(in dnsDict: [String: Any]) -> Int? {
+        var candidates: [Int] = []
+        if let searchOrder = dnsDict["SearchOrder"] as? Int, searchOrder > 0 {
+            candidates.append(searchOrder)
+        }
+        if let matchOrders = dnsDict["SupplementalMatchOrders"] as? [Int] {
+            for order in matchOrders where order > 0 {
+                candidates.append(order)
+            }
+        }
+        return candidates.min()
+    }
+
+    /// Computes the priority order for `State:/Network/Service/com.dnsswitcher.doh/DNS` strictly below any observed VPN order.
+    public static func computeOverrideOrder(minObservedOrder: Int?) -> Int {
+        let baseline = minObservedOrder ?? 5000
+        return min(100, max(1, baseline - 1))
+    }
+
     /// Builds a high-priority catch-all DNS resolver dictionary for `State:/Network/Service/com.dnsswitcher.doh/DNS`
-    /// that supersedes OpenVPN Connect's `Setup:/Network/Service/*/DNS` override without triggering `MacDNSWatchdog`.
+    /// that supersedes VPN and OpenVPN Connect overrides without mutating tunnel/setup DNS dicts in-place.
     public static func makeDoHOverrideDNSDict(searchOrder: Int = 100) -> [String: Any] {
         let clampedOrder = max(1, searchOrder)
         return [
@@ -284,8 +303,9 @@ public final class VPNDNSGuard: @unchecked Sendable {
             return
         }
 
-        let now = Date()
         var didModify = false
+        var needsDoHOverride = false
+        var minObservedOrder: Int? = nil
 
         if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/DNS" as CFString) as? [String] {
             for key in keys {
@@ -298,8 +318,19 @@ public final class VPNDNSGuard: @unchecked Sendable {
                     continue
                 }
 
-                guard let dnsDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
+                guard let initialDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
                     continue
+                }
+
+                // Restore any legacy in-place patched State:/Network/Service/*/DNS entries from v6
+                // so NEPacketTunnelProvider DNS never stays mutated to 127.0.0.1 on utunX.
+                var dnsDict = initialDict
+                if let restored = Self.makeRestoredDNSDict(from: initialDict) {
+                    if SCDynamicStoreSetValue(store, key as CFString, restored as CFDictionary) {
+                        fputs("[VPNDNSGuard] Restored legacy patched VPN service \(serviceID) DNS\n", stderr)
+                        dnsDict = restored
+                        didModify = true
+                    }
                 }
 
                 let hasIPv4 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv4" as CFString) != nil
@@ -324,38 +355,21 @@ public final class VPNDNSGuard: @unchecked Sendable {
                     dnsDict: dnsDict,
                     vpnBundleID: vpnBundleID
                 ) {
-                    var history = (writeTimestamps[serviceID] ?? []).filter { now.timeIntervalSince($0) < 10.0 }
-                    if history.count >= 6 {
-                        fputs("[VPNDNSGuard] Rate-limited writes for \(serviceID)\n", stderr)
-                        writeTimestamps[serviceID] = history
-                        continue
-                    }
-                    if let patched = Self.makePatchedDNSDict(from: dnsDict) {
-                        if SCDynamicStoreSetValue(store, key as CFString, patched as CFDictionary) {
-                            fputs("[VPNDNSGuard] Routed VPN service \(serviceID) DNS -> 127.0.0.1\n", stderr)
-                            history.append(now)
-                            writeTimestamps[serviceID] = history
-                            didModify = true
-                        } else {
-                            fputs("[VPNDNSGuard] Failed to update \(key)\n", stderr)
-                        }
-                    }
-                } else if let restored = Self.makeRestoredDNSDict(from: dnsDict) {
-                    if SCDynamicStoreSetValue(store, key as CFString, restored as CFDictionary) {
-                        fputs("[VPNDNSGuard] Restored excluded VPN service \(serviceID) DNS\n", stderr)
-                        didModify = true
+                    needsDoHOverride = true
+                    let observedOrder = Self.effectiveMinOrder(in: dnsDict) ?? 100000
+                    if let currentMin = minObservedOrder {
+                        minObservedOrder = min(currentMin, observedOrder)
+                    } else {
+                        minObservedOrder = observedOrder
                     }
                 }
             }
         }
 
         // Handle OpenVPN Connect overrides written directly into Setup:/Network/Service/<physical>/DNS.
-        // We MUST NOT mutate Setup:/Network/Service/<physical>/DNS directly because ovpnagent's
-        // MacDNSWatchdog immediately reverts it. Instead, we install a higher-priority catch-all
-        // resolver at State:/Network/Service/com.dnsswitcher.doh/DNS (lower SearchOrder).
-        var needsDoHOverride = false
-        var minOpenVPNSearchOrder = 5000
-
+        // Also avoid mutating Setup:/Network/Service/<physical>/DNS directly because ovpnagent's
+        // MacDNSWatchdog immediately reverts it. Instead, use the unscoped catch-all resolver at
+        // State:/Network/Service/com.dnsswitcher.doh/DNS for both VPN tunnels and OpenVPN Connect.
         if let setupKeys = SCDynamicStoreCopyKeyList(store, "Setup:/Network/Service/.*/DNS" as CFString) as? [String] {
             for key in setupKeys {
                 guard let setupDNS = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] else {
@@ -364,8 +378,11 @@ public final class VPNDNSGuard: @unchecked Sendable {
 
                 if Self.shouldInterceptOpenVPNSetupDNS(dnsDict: setupDNS) {
                     needsDoHOverride = true
-                    if let order = setupDNS["SearchOrder"] as? Int, order > 0 {
-                        minOpenVPNSearchOrder = min(minOpenVPNSearchOrder, order)
+                    let observedOrder = Self.effectiveMinOrder(in: setupDNS) ?? 5000
+                    if let currentMin = minObservedOrder {
+                        minObservedOrder = min(currentMin, observedOrder)
+                    } else {
+                        minObservedOrder = observedOrder
                     }
                 }
 
@@ -378,16 +395,17 @@ public final class VPNDNSGuard: @unchecked Sendable {
         }
 
         if needsDoHOverride {
-            let desiredOrder = min(100, max(1, minOpenVPNSearchOrder - 1))
+            let desiredOrder = Self.computeOverrideOrder(minObservedOrder: minObservedOrder)
             let existing = SCDynamicStoreCopyValue(store, Self.dohOverrideDNSKey as CFString) as? [String: Any]
             let alreadyInstalled = (existing?["ServerAddresses"] as? [String]) == ["127.0.0.1"] &&
                 (existing?["SupplementalMatchDomains"] as? [String]) == [""] &&
                 (existing?["SupplementalMatchOrders"] as? [Int]) == [desiredOrder] &&
+                (existing?["SupplementalMatchDomainsNoSearch"] as? Int) == 1 &&
                 (existing?["SearchOrder"] as? Int) == desiredOrder
             if !alreadyInstalled {
                 let dict = Self.makeDoHOverrideDNSDict(searchOrder: desiredOrder)
                 if SCDynamicStoreSetValue(store, Self.dohOverrideDNSKey as CFString, dict as CFDictionary) {
-                    fputs("[VPNDNSGuard] Installed priority DoH resolver (order=\(desiredOrder)) over OpenVPN Connect\n", stderr)
+                    fputs("[VPNDNSGuard] Installed priority DoH resolver (order=\(desiredOrder))\n", stderr)
                     didModify = true
                 } else {
                     fputs("[VPNDNSGuard] Failed to install priority DoH resolver\n", stderr)

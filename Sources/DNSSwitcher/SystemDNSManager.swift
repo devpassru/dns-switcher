@@ -10,7 +10,7 @@ public enum SystemDNSManager {
     public static let fallbackConfigPath = "/tmp/dnsswitcher-fallback-dns.txt"
     public static let vpnGuardConfigPath = "/tmp/dnsswitcher-vpn-guard.txt"
     private static let preservedVPNDNSDefaultsKey = "preservedVPNDNSServers"
-    public static let requiredBridgeVersion = 6
+    public static let requiredBridgeVersion = 7
     public static let bridgeVersionPath = "/Library/Application Support/DNSSwitcher/bridge.version"
 
     private static let cacheLock = NSLock()
@@ -339,9 +339,234 @@ public enum SystemDNSManager {
         return domains
     }
 
-    /// Returns true when macOS global DNS (`State:/Network/Global/DNS`) is active and does not include `127.0.0.1`
-    /// (e.g. a VPN service took over primary DNS priority) AND our priority DoH resolver is not active.
+    /// Parses `scutil --dns` output into structured resolver entries and identifies the effective catch-all resolver.
+    public static func parseScutilDNS(_ output: String) -> ScutilDNSInspection {
+        let hasProfile = output.contains("DNS-over-HTTPS") || output.contains("DNS-over-TLS") || output.contains("HTTPS : ")
+        var resolvers: [ScutilResolverInfo] = []
+
+        var currentIndex: Int?
+        var currentDomain: String?
+        var currentNameservers: [String] = []
+        var currentFlags = ""
+        var currentReach = ""
+        var currentOrder: Int?
+        var currentIfIndex: String?
+
+        func flushCurrent() {
+            guard let idx = currentIndex else { return }
+            resolvers.append(ScutilResolverInfo(
+                index: idx,
+                domain: currentDomain,
+                nameservers: currentNameservers,
+                flags: currentFlags,
+                reach: currentReach,
+                order: currentOrder,
+                ifIndex: currentIfIndex
+            ))
+            currentIndex = nil
+            currentDomain = nil
+            currentNameservers = []
+            currentFlags = ""
+            currentReach = ""
+            currentOrder = nil
+            currentIfIndex = nil
+        }
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("DNS configuration (for scoped queries)") {
+                break
+            }
+            if trimmed.hasPrefix("resolver #") {
+                flushCurrent()
+                let numStr = trimmed.dropFirst("resolver #".count).trimmingCharacters(in: .whitespaces)
+                currentIndex = Int(numStr)
+                continue
+            }
+            guard currentIndex != nil else { continue }
+
+            if trimmed.hasPrefix("domain"), let colon = trimmed.firstIndex(of: ":") {
+                let val = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                currentDomain = val
+            } else if trimmed.hasPrefix("nameserver["), let colon = trimmed.firstIndex(of: ":") {
+                let val = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty {
+                    currentNameservers.append(val)
+                }
+            } else if trimmed.hasPrefix("flags"), let colon = trimmed.firstIndex(of: ":") {
+                currentFlags = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            } else if trimmed.hasPrefix("reach"), let colon = trimmed.firstIndex(of: ":") {
+                currentReach = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            } else if trimmed.hasPrefix("order"), let colon = trimmed.firstIndex(of: ":") {
+                let val = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                currentOrder = Int(val)
+            } else if trimmed.hasPrefix("if_index"), let colon = trimmed.firstIndex(of: ":") {
+                currentIfIndex = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        flushCurrent()
+
+        let catchAllResolvers = resolvers.filter { $0.isCatchAll && !$0.nameservers.isEmpty }
+        let supplementalCatchAll = catchAllResolvers
+            .filter { $0.order != nil }
+            .min { ($0.order ?? Int.max) < ($1.order ?? Int.max) }
+        let effectiveCatchAll = supplementalCatchAll ?? catchAllResolvers.first
+
+        return ScutilDNSInspection(
+            resolvers: resolvers,
+            hasEncryptedDNSProfile: hasProfile,
+            effectiveCatchAllResolver: effectiveCatchAll
+        )
+    }
+
+    /// Inspects live macOS resolver ordering via `scutil --dns`.
+    public static func inspectSystemDNSResolvers() -> ScutilDNSInspection {
+        guard let output = runCommand("/usr/sbin/scutil", ["--dns"]) else {
+            return ScutilDNSInspection(resolvers: [], hasEncryptedDNSProfile: false, effectiveCatchAllResolver: nil)
+        }
+        return parseScutilDNS(output)
+    }
+
+    /// Probes 127.0.0.1:53 directly over UDP with a unique `.dnsswitcher.internal` canary query
+    /// to verify Port53Bridge forwards to our running LocalDoHProxy.
+    public static func probeDirectPort53Canary(timeoutMs: Int32 = 400) -> Bool {
+        let nonce = UUID().uuidString.prefix(8).lowercased()
+        let host = "probe-\(nonce).\(LocalDoHProxy.healthProbeDomainSuffix)"
+        let query = DNSPacket.buildAQuery(domain: host, txID: UInt16.random(in: 1...UInt16.max))
+        guard let reply = Port53Bridge.sendUDP(query: query, host: Port53Bridge.listenIP, port: Port53Bridge.listenPort, timeoutMs: timeoutMs) else {
+            return false
+        }
+        let ips = DNSPacket.extractARecords(from: reply)
+        return ips.contains(LocalDoHProxy.healthProbeExpectedIP)
+    }
+
+    /// Probes macOS system resolution (`getaddrinfo` via mDNSResponder) with a unique `.dnsswitcher.internal` canary
+    /// under a strict timeout so an unreachable or hijacked VPN resolver cannot hang the UI.
+    public static func probeSystemResolverCanary(timeoutSeconds: TimeInterval = 1.2) async -> Bool {
+        let nonce = UUID().uuidString.prefix(8).lowercased()
+        let host = "probe-\(nonce).\(LocalDoHProxy.healthProbeDomainSuffix)"
+
+        return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            func finish(_ ok: Bool) {
+                lock.lock()
+                if resumed {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                lock.unlock()
+                continuation.resume(returning: ok)
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                var hints = addrinfo()
+                hints.ai_family = AF_INET
+                hints.ai_socktype = SOCK_DGRAM
+
+                var res: UnsafeMutablePointer<addrinfo>?
+                let status = getaddrinfo(host, nil, &hints, &res)
+                defer {
+                    if let res = res {
+                        freeaddrinfo(res)
+                    }
+                }
+                guard status == 0, let first = res else {
+                    finish(false)
+                    return
+                }
+
+                var matched = false
+                var ptr: UnsafeMutablePointer<addrinfo>? = first
+                while let current = ptr {
+                    if let sa = current.pointee.ai_addr, current.pointee.ai_family == AF_INET {
+                        var addrIn = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        if inet_ntop(AF_INET, &addrIn, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                            if String(cString: buf) == LocalDoHProxy.healthProbeExpectedIP {
+                                matched = true
+                                break
+                            }
+                        }
+                    }
+                    ptr = current.pointee.ai_next
+                }
+                finish(matched)
+            }
+
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                finish(false)
+            }
+        }
+    }
+
+    /// Runs an end-to-end verification of bridge state, port-53 proxy reachability, system resolver path, and scutil DNS state.
+    public static func verifyDNSSetup() async -> DNSSetupVerificationResult {
+        clearCaches()
+        let bridgeRunning = Port53Bridge.isBridgeRunning()
+        let bridgeUpToDate = bridgeRunning && isBridgeBinaryUpToDate()
+
+        async let sysProbe = probeSystemResolverCanary()
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            let port53OK = bridgeRunning ? probeDirectPort53Canary() : false
+            let scutil = inspectSystemDNSResolvers()
+            let currentSys = currentSystemDNSServers()
+            let vpnActive = hasActiveVPNIPv4Interface()
+            return (port53OK, scutil, currentSys, vpnActive)
+        }.value
+
+        let systemOK = await sysProbe
+        return DNSSetupVerificationResult(
+            isBridgeRunning: bridgeRunning,
+            isBridgeUpToDate: bridgeUpToDate,
+            port53ReachedOurProxy: snapshot.0,
+            systemResolverReachedOurProxy: systemOK,
+            hasConflictingProfile: snapshot.1.hasEncryptedDNSProfile,
+            currentSystemServers: snapshot.2,
+            scutilInspection: snapshot.1,
+            isVPNActive: snapshot.3
+        )
+    }
+
+    /// Classifies a DNS setup verification snapshot into a single actionable issue, or `nil` when healthy.
+    public static func classifySetupIssue(from result: DNSSetupVerificationResult) -> DNSSetupIssue? {
+        if result.hasConflictingProfile && !result.systemResolverReachedOurProxy {
+            return .conflictingProfile
+        }
+        if !result.isBridgeRunning {
+            return .bridgeNotRunning
+        }
+        if !result.isBridgeUpToDate {
+            return .bridgeOutdated
+        }
+        if !result.port53ReachedOurProxy {
+            return .port53Hijacked(details: "Порт 127.0.0.1:53 не перенаправляет запросы в AI DNS")
+        }
+        if !result.systemResolverReachedOurProxy {
+            if !result.currentSystemServers.contains("127.0.0.1") {
+                return .systemDNSOverwritten(currentServers: result.currentSystemServers)
+            }
+            if let eff = result.scutilInspection.effectiveCatchAllResolver, !eff.isReachable {
+                return .resolverUnreachable
+            }
+            let activeServers = result.scutilInspection.effectiveCatchAllResolver?.nameservers ?? []
+            return .resolverHijacked(activeServers: activeServers, isVPNActive: result.isVPNActive)
+        }
+        return nil
+    }
+
+    /// Returns true when macOS global DNS (`State:/Network/Global/DNS`) or effective catch-all `scutil --dns`
+    /// resolver is active and does not route through `127.0.0.1`.
     public static func isGlobalDNSOverriddenByVPN() -> Bool {
+        let scutil = inspectSystemDNSResolvers()
+        if let effective = scutil.effectiveCatchAllResolver {
+            if !effective.nameservers.contains("127.0.0.1") || !effective.isReachable {
+                return true
+            }
+            return false
+        }
+
         guard let store = SCDynamicStoreCreate(nil, "DNSSwitcher" as CFString, nil, nil) else {
             return false
         }

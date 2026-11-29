@@ -196,3 +196,97 @@ public enum ProviderHealth: Equatable {
         }
     }
 }
+
+public enum DNSSetupIssue: Equatable, Sendable {
+    case conflictingProfile
+    case bridgeNotRunning
+    case bridgeOutdated
+    case port53Hijacked(details: String)
+    case systemDNSOverwritten(currentServers: [String])
+    case resolverHijacked(activeServers: [String], isVPNActive: Bool)
+    case resolverUnreachable
+}
+
+public struct ScutilResolverInfo: Equatable, Sendable {
+    public let index: Int
+    public let domain: String?
+    public let nameservers: [String]
+    public let flags: String
+    public let reach: String
+    public let order: Int?
+    public let ifIndex: String?
+
+    public init(
+        index: Int,
+        domain: String?,
+        nameservers: [String],
+        flags: String,
+        reach: String,
+        order: Int?,
+        ifIndex: String?
+    ) {
+        self.index = index
+        self.domain = domain
+        self.nameservers = nameservers
+        self.flags = flags
+        self.reach = reach
+        self.order = order
+        self.ifIndex = ifIndex
+    }
+
+    public var isReachable: Bool {
+        !reach.localizedCaseInsensitiveContains("Not Reachable") && !reach.contains("0x00000000")
+    }
+
+    public var isCatchAll: Bool {
+        guard let domain = domain?.trimmingCharacters(in: .whitespacesAndNewlines) else { return true }
+        return domain.isEmpty || domain == "."
+    }
+}
+
+public struct ScutilDNSInspection: Equatable, Sendable {
+    public let resolvers: [ScutilResolverInfo]
+    public let hasEncryptedDNSProfile: Bool
+    public let effectiveCatchAllResolver: ScutilResolverInfo?
+
+    public init(
+        resolvers: [ScutilResolverInfo],
+        hasEncryptedDNSProfile: Bool,
+        effectiveCatchAllResolver: ScutilResolverInfo?
+    ) {
+        self.resolvers = resolvers
+        self.hasEncryptedDNSProfile = hasEncryptedDNSProfile
+        self.effectiveCatchAllResolver = effectiveCatchAllResolver
+    }
+}
+
+public struct DNSSetupVerificationResult: Equatable, Sendable {
+    public let isBridgeRunning: Bool
+    public let isBridgeUpToDate: Bool
+    public let port53ReachedOurProxy: Bool
+    public let systemResolverReachedOurProxy: Bool
+    public let hasConflictingProfile: Bool
+    public let currentSystemServers: [String]
+    public let scutilInspection: ScutilDNSInspection
+    public let isVPNActive: Bool
+
+    public init(
+        isBridgeRunning: Bool,
+        isBridgeUpToDate: Bool,
+        port53ReachedOurProxy: Bool,
+        systemResolverReachedOurProxy: Bool,
+        hasConflictingProfile: Bool,
+        currentSystemServers: [String],
+        scutilInspection: ScutilDNSInspection,
+        isVPNActive: Bool
+    ) {
+        self.isBridgeRunning = isBridgeRunning
+        self.isBridgeUpToDate = isBridgeUpToDate
+        self.port53ReachedOurProxy = port53ReachedOurProxy
+        self.systemResolverReachedOurProxy = systemResolverReachedOurProxy
+        self.hasConflictingProfile = hasConflictingProfile
+        self.currentSystemServers = currentSystemServers
+        self.scutilInspection = scutilInspection
+        self.isVPNActive = isVPNActive
+    }
+}
