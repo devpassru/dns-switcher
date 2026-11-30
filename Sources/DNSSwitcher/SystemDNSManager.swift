@@ -10,7 +10,7 @@ public enum SystemDNSManager {
     public static let fallbackConfigPath = "/tmp/dnsswitcher-fallback-dns.txt"
     public static let vpnGuardConfigPath = "/tmp/dnsswitcher-vpn-guard.txt"
     private static let preservedVPNDNSDefaultsKey = "preservedVPNDNSServers"
-    public static let requiredBridgeVersion = 7
+    public static let requiredBridgeVersion = 8
     public static let bridgeVersionPath = "/Library/Application Support/DNSSwitcher/bridge.version"
 
     private static let cacheLock = NSLock()
@@ -96,14 +96,16 @@ public enum SystemDNSManager {
     }
 
     static func isPhysicalEthernetService(store: SCDynamicStore, serviceID: String) -> Bool {
-        if let ifaceDict = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(serviceID)/Interface" as CFString) as? [String: Any],
-           let name = ifaceDict["DeviceName"] as? String, name.hasPrefix("en") {
-            return true
+        if SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(serviceID)/VPN" as CFString) != nil {
+            return false
         }
         if let ipv4Dict = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(serviceID)/IPv4" as CFString) as? [String: Any],
-           let name = ipv4Dict["InterfaceName"] as? String ?? ipv4Dict["ConfirmedInterfaceName"] as? String,
-           name.hasPrefix("en") {
-            return true
+           (ipv4Dict["OverridePrimary"] as? Int) == 1 {
+            return false
+        }
+        if let ifaceDict = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(serviceID)/Interface" as CFString) as? [String: Any],
+           let name = ifaceDict["DeviceName"] as? String {
+            return name.hasPrefix("en")
         }
         return false
     }
